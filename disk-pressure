@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+
+"""
+Controlled Disk Usage Test Utility
+
+Purpose:
+    Creates test files in a target directory until the filesystem reaches
+    a specified disk usage percentage.
+
+Use case:
+    Useful for controlled disk-pressure testing, monitoring validation,
+    alert testing, and system behavior verification under low-storage conditions.
+
+Example:
+    python3 disk_fill_test.py /tmp/testdisk --target 75 --file-size-mb 100
+
+Dry run:
+    python3 disk_fill_test.py /tmp/testdisk --target 75 --file-size-mb 100 --dry-run
+
+Cleanup:
+    python3 disk_fill_test.py /tmp/testdisk --cleanup
+"""
+
+import argparse
+import os
+import shutil
+import sys
+import uuid
+from pathlib import Path
+
+
+FILE_PREFIX = "disk_test_file_"
+
+
+def get_disk_usage_percentage(directory: Path) -> int:
+    """
+    Calculate the current disk usage percentage for the filesystem
+    containing the specified directory.
+    """
+
+    usage = shutil.disk_usage(directory)
+
+    used_percentage = (usage.used / usage.total) * 100
+
+    return round(used_percentage)
+
+
+def create_test_file(directory: Path, file_size_mb: int) -> Path:
+    """
+    Create a test file of the requested size in megabytes.
+
+    The file is filled with random data from os.urandom().
+    This avoids sparse-file behavior and gives a realistic disk usage test.
+    """
+
+    file_name = f"{FILE_PREFIX}{uuid.uuid4().hex}.bin"
+    file_path = directory / file_name
+
+    bytes_to_write = file_size_mb * 1024 * 1024
+    chunk_size = 1024 * 1024
+
+    with open(file_path, "wb") as test_file:
+        remaining_bytes = bytes_to_write
+
+        while remaining_bytes > 0:
+            write_size = min(chunk_size, remaining_bytes)
+            test_file.write(os.urandom(write_size))
+            remaining_bytes -= write_size
+
+    return file_path
+
+
+def cleanup_test_files(directory: Path) -> int:
+    """
+    Remove files previously created by this script.
+    Only files matching the configured FILE_PREFIX are deleted.
+    """
+
+    deleted_count = 0
+
+    for file_path in directory.iterdir():
+        if file_path.is_file() and file_path.name.startswith(FILE_PREFIX):
+            file_path.unlink()
+            deleted_count += 1
+
+    return deleted_count
+
+
+def fill_disk_to_target(
+    directory: Path,
+    target_percentage: int,
+    file_size_mb: int,
+    dry_run: bool = False,
+) -> None:
+    """
+    Create test files until the filesystem reaches the requested
+    usage percentage.
+    """
+
+    current_percentage = get_disk_usage_percentage(directory)
+    file_count = 0
+
+    print(f"Current disk usage for {directory}: {current_percentage}%")
+    print(f"Target disk usage: {target_percentage}%")
+
+    if current_percentage >= target_percentage:
+        print(
+            f"No action needed. Current usage is already "
+            f"{current_percentage}%, which is at or above the target."
+        )
+        return
+
+    while current_percentage < target_percentage:
+        if dry_run:
+            print(
+                f"[DRY RUN] Would create a {file_size_mb} MB test file "
+                f"in {directory}."
+            )
+            print("[DRY RUN] Stopping after one simulated iteration.")
+            return
+
+        created_file = create_test_file(directory, file_size_mb)
+        file_count += 1
+
+        current_percentage = get_disk_usage_percentage(directory)
+
+        print(
+            f"Created file #{file_count}: {created_file.name} "
+            f"({file_size_mb} MB). Current disk usage: {current_percentage}%"
+        )
+
+    print(
+        f"Completed. Created {file_count} files. "
+        f"Final disk usage: {current_percentage}%"
+    )
+
+
+def validate_arguments(args: argparse.Namespace) -> None:
+    """
+    Validate command-line arguments before running the disk test.
+    """
+
+    directory = Path(args.directory)
+
+    if not directory.exists():
+        raise ValueError(f"Directory does not exist: {directory}")
+
+    if not directory.is_dir():
+        raise ValueError(f"Path is not a directory: {directory}")
+
+    if args.target is not None:
+        if args.target < 1 or args.target > args.max_allowed_target:
+            raise ValueError(
+                f"Target percentage must be between 1 and "
+                f"{args.max_allowed_target}."
+            )
+
+    if args.file_size_mb < 1:
+        raise ValueError("File size must be at least 1 MB.")
+
+
+def parse_arguments() -> argparse.Namespace:
+    """
+    Parse command-line arguments.
+    """
+
+    parser = argparse.ArgumentParser(
+        description="Create test files until a target disk usage percentage is reached."
+    )
+
+    parser.add_argument(
+        "directory",
+        help="Directory where test files should be created.",
+    )
+
+    parser.add_argument(
+        "--target",
+        type=int,
+        help="Target disk usage percentage to reach.",
+    )
+
+    parser.add_argument(
+        "--file-size-mb",
+        type=int,
+        default=100,
+        help="Size of each generated test file in MB. Default: 100.",
+    )
+
+    parser.add_argument(
+        "--max-allowed-target",
+        type=int,
+        default=90,
+        help="Safety cap for maximum allowed target percentage. Default: 90.",
+    )
+
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show what would happen without creating files.",
+    )
+
+    parser.add_argument(
+        "--cleanup",
+        action="store_true",
+        help="Delete files previously created by this script.",
+    )
+
+    return parser.parse_args()
+
+
+def main() -> int:
+    """
+    Main program entry point.
+    """
+
+    args = parse_arguments()
+
+    try:
+        validate_arguments(args)
+
+        directory = Path(args.directory)
+
+        if args.cleanup:
+            deleted_count = cleanup_test_files(directory)
+            print(f"Cleanup complete. Deleted {deleted_count} test files.")
+            return 0
+
+        if args.target is None:
+            raise ValueError("You must provide --target unless using --cleanup.")
+
+        fill_disk_to_target(
+            directory=directory,
+            target_percentage=args.target,
+            file_size_mb=args.file_size_mb,
+            dry_run=args.dry_run,
+        )
+
+        return 0
+
+    except Exception as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
